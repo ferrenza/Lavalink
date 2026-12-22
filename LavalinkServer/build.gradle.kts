@@ -83,6 +83,7 @@ dependencies {
     implementation(libs.lavaplayer.ip.rotator)
 
     implementation(libs.lavadsp)
+    implementation("net.java.dev.jna:jna:5.15.0")
     implementation(libs.kotlin.reflect)
     implementation(libs.logback)
     implementation(libs.sentry.logback)

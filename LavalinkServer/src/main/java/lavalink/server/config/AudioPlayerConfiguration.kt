@@ -2,6 +2,7 @@ package lavalink.server.config
 
 import com.sedmelluq.discord.lavaplayer.container.MediaContainerProbe
 import com.sedmelluq.discord.lavaplayer.container.MediaContainerRegistry
+import com.sedmelluq.discord.lavaplayer.format.StandardAudioDataFormats
 import com.sedmelluq.discord.lavaplayer.player.AudioConfiguration
 import com.sedmelluq.discord.lavaplayer.player.AudioPlayerManager
 import com.sedmelluq.discord.lavaplayer.player.DefaultAudioPlayerManager
@@ -21,6 +22,7 @@ import com.sedmelluq.lava.extensions.youtuberotator.planner.*
 import com.sedmelluq.lava.extensions.youtuberotator.tools.ip.Ipv4Block
 import com.sedmelluq.lava.extensions.youtuberotator.tools.ip.Ipv6Block
 import dev.arbjerg.lavalink.api.AudioPlayerManagerConfiguration
+import lavalink.server.player.DynamicOpusEncoder
 import org.apache.http.HttpHost
 import org.apache.http.auth.AuthScope
 import org.apache.http.auth.UsernamePasswordCredentials
@@ -92,6 +94,17 @@ class AudioPlayerConfiguration {
             serverConfig.resamplingQuality?.let { resamplingQuality ->
                 log.debug("Setting resamplingQuality to $resamplingQuality")
                 it.resamplingQuality = resamplingQuality
+            }
+
+            if (DynamicOpusEncoder.isAvailable) {
+                if (serverConfig.resamplingQuality == null) {
+                    it.resamplingQuality = AudioConfiguration.ResamplingQuality.HIGH
+                }
+                it.outputFormat = StandardAudioDataFormats.DISCORD_PCM_S16_LE
+                log.info(
+                    "Dynamic per-guild libopus encoder enabled (outputFormat=DISCORD_PCM_S16_LE, resamplingQuality={})",
+                    it.resamplingQuality
+                )
             }
         }
 

@@ -105,7 +105,10 @@ data class PlayerState(
     val time: Long,
     val position: Long,
     val connected: Boolean,
-    val ping: Long
+    val ping: Long,
+    val bitrate: Int? = null,
+    val opusKbps: Double? = null,
+    val wireKbps: Double? = null
 )
 
 @Serializable
@@ -127,5 +130,10 @@ data class PlayerUpdate(
     val volume: Omissible<Int> = Omissible.Omitted(),
     val paused: Omissible<Boolean> = Omissible.Omitted(),
     val filters: Omissible<Filters> = Omissible.Omitted(),
-    val voice: Omissible<VoiceState> = Omissible.Omitted()
+    val voice: Omissible<VoiceState> = Omissible.Omitted(),
+    val bitrate: Omissible<Int> = Omissible.Omitted(),
+    val vbr: Omissible<Boolean> = Omissible.Omitted(),
+    val constrained: Omissible<Boolean> = Omissible.Omitted(),
+    val resamplingQuality: Omissible<String> = Omissible.Omitted(),
+    val opusEncoderComplexity: Omissible<Int> = Omissible.Omitted()
 )

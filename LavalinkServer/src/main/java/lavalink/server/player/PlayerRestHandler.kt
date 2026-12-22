@@ -1,5 +1,6 @@
 package lavalink.server.player
 
+import com.sedmelluq.discord.lavaplayer.player.AudioConfiguration
 import com.sedmelluq.discord.lavaplayer.tools.FriendlyException
 import com.sedmelluq.discord.lavaplayer.track.AudioTrack
 import com.sedmelluq.discord.lavaplayer.track.TrackMarker
@@ -160,6 +161,45 @@ class PlayerRestHandler(
 
         playerUpdate.volume.ifPresent {
             player.setVolume(it)
+        }
+
+        playerUpdate.resamplingQuality.ifPresent { rawQuality ->
+            val mapped = when (rawQuality.uppercase()) {
+                "HIGHEST", "HIGH" -> AudioConfiguration.ResamplingQuality.HIGH
+                "MEDIUM" -> AudioConfiguration.ResamplingQuality.MEDIUM
+                "LOW" -> AudioConfiguration.ResamplingQuality.LOW
+                else -> throw ResponseStatusException(
+                    HttpStatus.BAD_REQUEST,
+                    "Invalid resamplingQuality: $rawQuality (expected HIGHEST, HIGH, MEDIUM, or LOW)"
+                )
+            }
+            context.audioPlayerManager.configuration.resamplingQuality = mapped
+        }
+
+        val bitrateOpt = playerUpdate.bitrate
+        val vbrOpt = playerUpdate.vbr
+        val constrainedOpt = playerUpdate.constrained
+        val complexityOpt = playerUpdate.opusEncoderComplexity
+        if (bitrateOpt is Omissible.Present || vbrOpt is Omissible.Present || constrainedOpt is Omissible.Present || complexityOpt is Omissible.Present) {
+            if (bitrateOpt is Omissible.Present && bitrateOpt.value != -1 && bitrateOpt.value < DynamicOpusEncoder.MIN_BITRATE_BPS) {
+                throw ResponseStatusException(
+                    HttpStatus.BAD_REQUEST,
+                    "bitrate must be -1 (max) or at least ${DynamicOpusEncoder.MIN_BITRATE_BPS} bps"
+                )
+            }
+            if (complexityOpt is Omissible.Present && complexityOpt.value !in 0..10) {
+                throw ResponseStatusException(
+                    HttpStatus.BAD_REQUEST,
+                    "opusEncoderComplexity must be between 0 and 10"
+                )
+            }
+            player.applyAudioConfig(
+                bitrateBps = (bitrateOpt as? Omissible.Present)?.value,
+                vbr = (vbrOpt as? Omissible.Present)?.value,
+                constrained = (constrainedOpt as? Omissible.Present)?.value,
+                encoderComplexity = (complexityOpt as? Omissible.Present)?.value
+            )
+            SocketServer.sendPlayerUpdate(context, player)
         }
 
         // we handle position differently for playing new tracks

@@ -67,6 +67,7 @@ final class SocketServer(
             if (socketContext.sessionPaused) return
 
             val connection = socketContext.koe.getConnection(player.guildId)?.gatewayConnection
+            val bw = player.audioBandwidthSnapshot()
             socketContext.sendMessage(
                     Message.Serializer,
                     Message.PlayerUpdateEvent(
@@ -74,7 +75,10 @@ final class SocketServer(
                         System.currentTimeMillis(),
                         player.audioPlayer.playingTrack?.position ?: 0,
                         connection?.isOpen == true,
-                        connection?.ping ?: -1L
+                        connection?.ping ?: -1L,
+                        bw?.targetBitrateBps,
+                        bw?.opusKbps,
+                        bw?.wireKbps
                     ),
                     player.guildId.toString()
                 )

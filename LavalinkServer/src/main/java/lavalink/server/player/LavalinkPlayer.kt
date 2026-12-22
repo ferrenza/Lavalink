@@ -49,7 +49,17 @@ class LavalinkPlayer(
     audioPlayerManager: AudioPlayerManager,
     pluginInfoModifiers: List<AudioPluginInfoModifier>
 ) : AudioEventAdapter(), IPlayer {
-    private val buffer = ByteBuffer.allocate(StandardAudioDataFormats.DISCORD_OPUS.maximumChunkSize())
+    private val dynamicEncoder: DynamicOpusEncoder? =
+        if (audioPlayerManager.configuration.outputFormat == StandardAudioDataFormats.DISCORD_PCM_S16_LE && DynamicOpusEncoder.isAvailable) {
+            DynamicOpusEncoder(guildId)
+        } else {
+            null
+        }
+    private val buffer: ByteBuffer = if (dynamicEncoder != null) {
+        ByteBuffer.allocateDirect(StandardAudioDataFormats.DISCORD_PCM_S16_LE.maximumChunkSize())
+    } else {
+        ByteBuffer.allocate(StandardAudioDataFormats.DISCORD_OPUS.maximumChunkSize())
+    }
     private val mutableFrame = MutableAudioFrame().apply { setBuffer(buffer) }
 
     val audioLossCounter = AudioLossCounter()
@@ -74,8 +84,22 @@ class LavalinkPlayer(
     override val track: AudioTrack?
         get() = audioPlayer.playingTrack
 
+    fun applyAudioConfig(
+        bitrateBps: Int? = null,
+        vbr: Boolean? = null,
+        constrained: Boolean? = null,
+        encoderComplexity: Int? = null
+    ) {
+        dynamicEncoder?.configure(bitrateBps, vbr, constrained, encoderComplexity)
+    }
+
+    fun audioBandwidthSnapshot(): DynamicOpusEncoder.BandwidthSnapshot? {
+        return dynamicEncoder?.snapshot()
+    }
+
     fun destroy() {
         audioPlayer.destroy()
+        dynamicEncoder?.close()
     }
 
     fun provideTo(connection: MediaConnection) {
@@ -138,9 +162,24 @@ class LavalinkPlayer(
         }
 
         override fun provideFrame(buf: ByteBuf): Boolean {
-            audioLossCounter.onSuccess()
-            buf.writeBytes(buffer.flip())
-            return true
+            val encoder = dynamicEncoder
+            return if (encoder != null) {
+                val pcm = buffer.flip()
+                if (pcm.remaining() == 0) {
+                    audioLossCounter.onLoss()
+                    false
+                } else if (encoder.encode(pcm, buf) > 0) {
+                    audioLossCounter.onSuccess()
+                    true
+                } else {
+                    audioLossCounter.onLoss()
+                    false
+                }
+            } else {
+                audioLossCounter.onSuccess()
+                buf.writeBytes(buffer.flip())
+                true
+            }
         }
     }
 }
