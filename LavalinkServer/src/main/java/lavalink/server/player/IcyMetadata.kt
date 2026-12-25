@@ -5,6 +5,7 @@ import com.sedmelluq.discord.lavaplayer.container.MediaContainerRegistry
 import com.sedmelluq.discord.lavaplayer.source.http.HttpAudioSourceManager
 import com.sedmelluq.discord.lavaplayer.source.http.HttpAudioTrack
 import com.sedmelluq.discord.lavaplayer.tools.Units
+import com.sedmelluq.discord.lavaplayer.tools.io.HttpClientTools
 import com.sedmelluq.discord.lavaplayer.tools.io.HttpInterface
 import com.sedmelluq.discord.lavaplayer.tools.io.PersistentHttpStream
 import com.sedmelluq.discord.lavaplayer.tools.io.SeekableInputStream
@@ -14,13 +15,19 @@ import com.sedmelluq.discord.lavaplayer.track.InternalAudioTrack
 import com.sedmelluq.discord.lavaplayer.track.info.AudioTrackInfoProvider
 import com.sedmelluq.discord.lavaplayer.track.playback.LocalAudioTrackExecutor
 import dev.arbjerg.lavalink.protocol.v4.StreamMetadata
+import org.apache.http.ConnectionClosedException
 import org.apache.http.HttpResponse
 import org.apache.http.client.methods.CloseableHttpResponse
 import org.apache.http.client.methods.HttpGet
 import org.slf4j.LoggerFactory
+import java.io.BufferedInputStream
+import java.io.DataInput
+import java.io.EOFException
 import java.io.FilterInputStream
 import java.io.IOException
 import java.io.InputStream
+import java.net.SocketException
+import java.net.SocketTimeoutException
 import java.net.URI
 import java.net.URLDecoder
 import java.nio.ByteBuffer
@@ -147,6 +154,22 @@ object IcyMetadataParser {
         )
     }
 
+    /**
+     * Merges refreshed ICY response headers after a stream reconnect without
+     * wiping the last known track title or artwork metadata.
+     */
+    fun mergeHeaders(current: StreamMetadata?, headerMeta: StreamMetadata): StreamMetadata {
+        if (current == null) return headerMeta
+        return current.copy(
+            icyName = headerMeta.icyName ?: current.icyName,
+            icyDescription = headerMeta.icyDescription ?: current.icyDescription,
+            icyGenre = headerMeta.icyGenre ?: current.icyGenre,
+            icyBitrate = headerMeta.icyBitrate ?: current.icyBitrate,
+            icyUrl = headerMeta.icyUrl ?: current.icyUrl,
+            icyMetaint = headerMeta.icyMetaint ?: current.icyMetaint
+        )
+    }
+
     fun mergeInline(current: StreamMetadata, rawBytes: ByteArray, length: Int): StreamMetadata? {
         val decoded = decodeBytes(rawBytes, length)
         if (decoded.isBlank()) return null
@@ -249,12 +272,127 @@ class IcyStrippingInputStream(
     }
 }
 
-private class LiveIcySeekableStream(
-    private val response: CloseableHttpResponse,
-    private val stream: InputStream,
-    contentLength: Long = Units.CONTENT_LENGTH_UNKNOWN
+internal class LiveIcyPersistentStream(
+    private val httpInterface: HttpInterface,
+    private val initialUri: URI,
+    initialResponse: CloseableHttpResponse,
+    contentLength: Long = Units.CONTENT_LENGTH_UNKNOWN,
+    private val onMetadata: (StreamMetadata) -> Unit
 ) : SeekableInputStream(contentLength, 0L) {
+    companion object {
+        private val log = LoggerFactory.getLogger(LiveIcyPersistentStream::class.java)
+        private const val MAX_RECONNECT_ATTEMPTS = 3
+        private const val STREAM_BUFFER_BYTES = 8192
+    }
+
     private var position = 0L
+    private var currentResponse: CloseableHttpResponse? = null
+    private var currentStream: InputStream? = null
+    private var lastMetadata: StreamMetadata? = null
+    private var consecutiveFailures = 0
+    @Volatile
+    private var closed = false
+
+    init {
+        attachResponse(initialResponse)
+    }
+
+    private fun attachResponse(response: CloseableHttpResponse) {
+        val rawMetaint = response.getFirstHeader("icy-metaint")?.value?.trim()?.toIntOrNull()
+        val metaint = rawMetaint?.takeIf { it in 1..IcyHttpAudioTrack.MAX_ICY_METAINT }
+        val hasIcyHeader = response.allHeaders.any { it.name.startsWith("icy-", ignoreCase = true) }
+        val headerMeta = IcyMetadataParser.fromHeaders(response, metaint)
+        val mergedMeta = IcyMetadataParser.mergeHeaders(lastMetadata, headerMeta)
+
+        val entityStream = response.entity?.content
+            ?: run {
+                response.close()
+                throw IOException("Empty response body for $initialUri")
+            }
+
+        if (hasIcyHeader || metaint != null) {
+            if (mergedMeta != lastMetadata) {
+                lastMetadata = mergedMeta
+                onMetadata(mergedMeta)
+            }
+        }
+
+        val buffered = BufferedInputStream(entityStream, STREAM_BUFFER_BYTES)
+        currentResponse = response
+        currentStream = if (metaint != null) {
+            IcyStrippingInputStream(buffered, metaint, mergedMeta) { updated ->
+                lastMetadata = updated
+                onMetadata(updated)
+            }
+        } else {
+            buffered
+        }
+    }
+
+    private fun isRetriable(error: IOException): Boolean {
+        return HttpClientTools.isRetriableNetworkException(error) ||
+            error is SocketException ||
+            error is SocketTimeoutException ||
+            error is EOFException ||
+            error is ConnectionClosedException
+    }
+
+    private fun closeCurrent() {
+        try {
+            currentStream?.close()
+        } catch (_: IOException) {
+            // Ignore close errors during reconnect or shutdown.
+        } finally {
+            currentStream = null
+        }
+        try {
+            currentResponse?.close()
+        } catch (_: IOException) {
+            // Ignore close errors during reconnect or shutdown.
+        } finally {
+            currentResponse = null
+        }
+    }
+
+    private fun reconnect(cause: IOException): Boolean {
+        if (closed || !isRetriable(cause)) {
+            return false
+        }
+        var lastError: IOException = cause
+        while (!closed && consecutiveFailures < MAX_RECONNECT_ATTEMPTS) {
+            consecutiveFailures += 1
+            closeCurrent()
+            val backoffMs = 250L * consecutiveFailures
+            log.debug(
+                "Reconnecting live ICY stream {} (attempt {}/{}) after {}: {}",
+                initialUri,
+                consecutiveFailures,
+                MAX_RECONNECT_ATTEMPTS,
+                lastError.javaClass.simpleName,
+                lastError.message
+            )
+            try {
+                Thread.sleep(backoffMs)
+            } catch (ie: InterruptedException) {
+                Thread.currentThread().interrupt()
+                throw IOException("Interrupted while reconnecting ICY stream $initialUri", ie)
+            }
+            if (closed) {
+                return false
+            }
+            try {
+                val (_, freshResponse) = IcyHttpAudioTrack.openWithRedirects(httpInterface, initialUri, sendIcyHeader = true)
+                attachResponse(freshResponse)
+                return true
+            } catch (e: IOException) {
+                lastError = e
+                if (!isRetriable(e)) {
+                    throw e
+                }
+            }
+        }
+        throw lastError
+    }
 
     override fun getPosition(): Long = position
 
@@ -267,23 +405,41 @@ private class LiveIcySeekableStream(
     override fun getTrackInfoProviders(): List<AudioTrackInfoProvider> = emptyList()
 
     override fun read(): Int {
-        val b = stream.read()
-        if (b >= 0) position += 1L
-        return b
+        while (true) {
+            val stream = currentStream ?: return -1
+            try {
+                val b = stream.read()
+                if (b >= 0) {
+                    consecutiveFailures = 0
+                    position += 1L
+                }
+                return b
+            } catch (e: IOException) {
+                if (!reconnect(e)) throw e
+            }
+        }
     }
 
     override fun read(b: ByteArray, off: Int, len: Int): Int {
-        val n = stream.read(b, off, len)
-        if (n > 0) position += n.toLong()
-        return n
+        if (len == 0) return 0
+        while (true) {
+            val stream = currentStream ?: return -1
+            try {
+                val n = stream.read(b, off, len)
+                if (n > 0) {
+                    consecutiveFailures = 0
+                    position += n.toLong()
+                }
+                return n
+            } catch (e: IOException) {
+                if (!reconnect(e)) throw e
+            }
+        }
     }
 
     override fun close() {
-        try {
-            stream.close()
-        } finally {
-            response.close()
-        }
+        closed = true
+        closeCurrent()
     }
 }
 
@@ -294,8 +450,51 @@ class IcyHttpAudioTrack(
 ) : HttpAudioTrack(trackInfo, containerDescriptor, icySourceManager) {
     companion object {
         private val log = LoggerFactory.getLogger(IcyHttpAudioTrack::class.java)
-        private const val MAX_ICY_METAINT = 1_048_576
+        internal const val MAX_ICY_METAINT = 1_048_576
+        private const val MAX_REDIRECTS = 5
         private val PLAYLIST_EXT = Regex("\\.(?:m3u8?|mpd|pls|ts)(?:$|[?#])", RegexOption.IGNORE_CASE)
+        private val PLAYLIST_CONTENT_TYPES = setOf(
+            "application/vnd.apple.mpegurl",
+            "application/x-mpegurl",
+            "audio/mpegurl",
+            "audio/x-mpegurl",
+            "audio/vnd.apple.mpegurl",
+            "audio/x-scpls",
+            "application/pls+xml",
+            "application/dash+xml"
+        )
+
+        internal fun openWithRedirects(
+            httpInterface: HttpInterface,
+            initialUri: URI,
+            sendIcyHeader: Boolean = true
+        ): Pair<URI, CloseableHttpResponse> {
+            var currentUri = initialUri
+            for (hop in 0..MAX_REDIRECTS) {
+                val request = HttpGet(currentUri).apply {
+                    if (sendIcyHeader) {
+                        setHeader("Icy-MetaData", "1")
+                    }
+                }
+                val response = httpInterface.execute(request)
+                val redirect = HttpClientTools.getRedirectLocation(currentUri.toString(), response)
+                if (redirect != null) {
+                    response.close()
+                    if (hop == MAX_REDIRECTS) {
+                        throw IOException("Too many redirects (>$MAX_REDIRECTS) for $initialUri")
+                    }
+                    currentUri = URI(redirect)
+                    continue
+                }
+                val statusCode = response.statusLine.statusCode
+                if (!HttpClientTools.isSuccessWithContent(statusCode)) {
+                    response.close()
+                    throw IOException("HTTP stream returned status $statusCode for $currentUri")
+                }
+                return currentUri to response
+            }
+            throw IOException("Too many redirects for $initialUri")
+        }
     }
 
     @Volatile
@@ -318,14 +517,18 @@ class IcyHttpAudioTrack(
                 return
             }
 
-            val request = HttpGet(uri).apply {
-                setHeader("Icy-MetaData", "1")
-            }
-            val response = httpInterface.execute(request)
-            val statusCode = response.statusLine.statusCode
-            if (statusCode >= 400) {
+            val (resolvedUri, response) = openWithRedirects(httpInterface, uri, sendIcyHeader = true)
+
+            val contentType = response.getFirstHeader("Content-Type")?.value
+                ?.substringBefore(';')
+                ?.trim()
+                ?.lowercase()
+            if (contentType != null && contentType in PLAYLIST_CONTENT_TYPES) {
                 response.close()
-                throw IOException("HTTP stream returned status $statusCode for $identifier")
+                PersistentHttpStream(httpInterface, resolvedUri, Units.CONTENT_LENGTH_UNKNOWN).use { stream ->
+                    processDelegate(containerTrackFactory.createTrack(trackInfo, stream) as InternalAudioTrack, localExecutor)
+                }
+                return
             }
 
             val rawMetaint = response.getFirstHeader("icy-metaint")?.value?.trim()?.toIntOrNull()
@@ -336,33 +539,25 @@ class IcyHttpAudioTrack(
             // Normal seekable HTTP media files fall back to PersistentHttpStream for Range seeking.
             if (metaint == null && !hasIcyHeader && contentLength > 0L) {
                 response.close()
-                PersistentHttpStream(httpInterface, uri, Units.CONTENT_LENGTH_UNKNOWN).use { stream ->
+                PersistentHttpStream(httpInterface, resolvedUri, contentLength).use { stream ->
                     processDelegate(containerTrackFactory.createTrack(trackInfo, stream) as InternalAudioTrack, localExecutor)
                 }
                 return
             }
 
-            val initialMeta = IcyMetadataParser.fromHeaders(response, metaint)
-            if (hasIcyHeader) {
-                log.debug("Opened ICY stream url={} metaint={} icyName={}", identifier, metaint, initialMeta.icyName)
-                metadataListener?.invoke(initialMeta)
+            if (hasIcyHeader || metaint != null) {
+                log.debug(
+                    "Opened ICY stream url={} resolved={} metaint={} icyName={}",
+                    identifier,
+                    resolvedUri,
+                    metaint,
+                    response.getFirstHeader("icy-name")?.value
+                )
             }
 
-            val entityStream = response.entity?.content
-                ?: run {
-                    response.close()
-                    throw IOException("Empty response body for $identifier")
-                }
-
-            val audioStream: InputStream = if (metaint != null) {
-                IcyStrippingInputStream(entityStream, metaint, initialMeta) { updated ->
-                    metadataListener?.invoke(updated)
-                }
-            } else {
-                entityStream
-            }
-
-            LiveIcySeekableStream(response, audioStream, contentLength).use { seekable ->
+            LiveIcyPersistentStream(httpInterface, uri, response, contentLength) { updated ->
+                metadataListener?.invoke(updated)
+            }.use { seekable ->
                 processDelegate(containerTrackFactory.createTrack(trackInfo, seekable) as InternalAudioTrack, localExecutor)
             }
         }
@@ -387,5 +582,14 @@ class IcyHttpAudioSourceManager(containerRegistry: MediaContainerRegistry) : Htt
 
     override fun createTrack(trackInfo: AudioTrackInfo, containerDescriptor: MediaContainerDescriptor): AudioTrack {
         return IcyHttpAudioTrack(trackInfo, containerDescriptor, this)
+    }
+
+    override fun decodeTrack(trackInfo: AudioTrackInfo, input: DataInput): AudioTrack? {
+        val containerTrackFactory = decodeTrackFactory(input)
+        return if (containerTrackFactory != null) {
+            createTrack(trackInfo, containerTrackFactory)
+        } else {
+            null
+        }
     }
 }

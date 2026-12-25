@@ -245,6 +245,10 @@ class DynamicOpusEncoder(private val guildId: Long) : Closeable {
                 windowWireBytes = 0
                 windowFrames = 0
             }
+        } else if (elapsedNs >= STATS_RESET_WINDOW_NS && windowFrames == 0L) {
+            lastOpusKbps = 0.0
+            lastWireKbps = 0.0
+            windowStartNs = now
         }
         return BandwidthSnapshot(
             targetBitrateBps = targetBitrateBps,

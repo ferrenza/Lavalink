@@ -124,7 +124,10 @@ class LavalinkPlayer(
         return streamMetadata
     }
 
-    private fun handleStreamMetadata(metadata: StreamMetadata) {
+    private fun handleStreamMetadata(track: AudioTrack, metadata: StreamMetadata) {
+        if (audioPlayer.playingTrack !== track) {
+            return
+        }
         if (metadata != streamMetadata) {
             streamMetadata = metadata
             sendPlayerUpdate(socketContext, this)
@@ -134,6 +137,7 @@ class LavalinkPlayer(
     fun destroy() {
         keepAliveFuture?.cancel(false)
         updateFuture?.cancel(false)
+        (audioPlayer.playingTrack as? IcyHttpAudioTrack)?.setMetadataListener(null)
         activeProvider = null
         streamMetadata = null
         audioPlayer.destroy()
@@ -153,9 +157,13 @@ class LavalinkPlayer(
 
 
     override fun play(track: AudioTrack) {
+        val previous = audioPlayer.playingTrack
+        if (previous is IcyHttpAudioTrack) {
+            previous.setMetadataListener(null)
+        }
         streamMetadata = null
         if (track is IcyHttpAudioTrack) {
-            track.setMetadataListener { meta -> handleStreamMetadata(meta) }
+            track.setMetadataListener { meta -> handleStreamMetadata(track, meta) }
         }
         audioPlayer.playTrack(track)
         sendPlayerUpdate(socketContext, this)
@@ -183,6 +191,9 @@ class LavalinkPlayer(
         // updateFuture has not be initialised yet somehow.
         updateFuture?.cancel(false)
         keepAliveFuture?.cancel(false)
+        if (track is IcyHttpAudioTrack) {
+            track.setMetadataListener(null)
+        }
         if (endReason != AudioTrackEndReason.REPLACED) {
             streamMetadata = null
         }
