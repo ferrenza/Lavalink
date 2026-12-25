@@ -23,6 +23,7 @@ import com.sedmelluq.lava.extensions.youtuberotator.tools.ip.Ipv4Block
 import com.sedmelluq.lava.extensions.youtuberotator.tools.ip.Ipv6Block
 import dev.arbjerg.lavalink.api.AudioPlayerManagerConfiguration
 import lavalink.server.player.DynamicOpusEncoder
+import lavalink.server.player.IcyHttpAudioSourceManager
 import org.apache.http.HttpHost
 import org.apache.http.auth.AuthScope
 import org.apache.http.auth.UsernamePasswordCredentials
@@ -207,10 +208,11 @@ class AudioPlayerConfiguration {
 
         // This must be loaded last
         if (sources.isHttp) {
-            val httpAudioSourceManager = HttpAudioSourceManager(mcr)
+            val httpAudioSourceManager = IcyHttpAudioSourceManager(mcr)
 
             serverConfig.httpConfig?.let { httpConfig ->
                 httpAudioSourceManager.configureBuilder {
+                    it.setUserAgent(IcyHttpAudioSourceManager.DEFAULT_USER_AGENT)
                     if (httpConfig.proxyHost.isNotBlank()) {
                         val credsProvider: CredentialsProvider = BasicCredentialsProvider()
                         credsProvider.setCredentials(

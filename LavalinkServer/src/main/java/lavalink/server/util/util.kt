@@ -105,7 +105,8 @@ fun LavalinkPlayer.toPlayer(context: SocketContext, pluginInfoModifiers: List<Au
             connection?.ping ?: -1,
             bw?.targetBitrateBps,
             bw?.opusKbps,
-            bw?.wireKbps
+            bw?.wireKbps,
+            streamMetadataSnapshot()
         ),
         VoiceState(
             voiceServerInfo?.token ?: "",

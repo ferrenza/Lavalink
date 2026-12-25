@@ -78,7 +78,8 @@ final class SocketServer(
                         connection?.ping ?: -1L,
                         bw?.targetBitrateBps,
                         bw?.opusKbps,
-                        bw?.wireKbps
+                        bw?.wireKbps,
+                        player.streamMetadataSnapshot()
                     ),
                     player.guildId.toString()
                 )

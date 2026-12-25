@@ -101,6 +101,21 @@ data class VoiceState(
 )
 
 @Serializable
+data class StreamMetadata(
+    val streamTitle: String? = null,
+    val streamUrl: String? = null,
+    val artist: String? = null,
+    val album: String? = null,
+    val artworkUrl: String? = null,
+    val icyName: String? = null,
+    val icyDescription: String? = null,
+    val icyGenre: String? = null,
+    val icyBitrate: Int? = null,
+    val icyUrl: String? = null,
+    val icyMetaint: Int? = null
+)
+
+@Serializable
 data class PlayerState(
     val time: Long,
     val position: Long,
@@ -108,7 +123,8 @@ data class PlayerState(
     val ping: Long,
     val bitrate: Int? = null,
     val opusKbps: Double? = null,
-    val wireKbps: Double? = null
+    val wireKbps: Double? = null,
+    val streamMetadata: StreamMetadata? = null
 )
 
 @Serializable

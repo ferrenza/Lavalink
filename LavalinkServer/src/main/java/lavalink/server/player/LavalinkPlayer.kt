@@ -30,6 +30,7 @@ import com.sedmelluq.discord.lavaplayer.track.AudioTrackEndReason
 import com.sedmelluq.discord.lavaplayer.track.playback.MutableAudioFrame
 import dev.arbjerg.lavalink.api.AudioPluginInfoModifier
 import dev.arbjerg.lavalink.api.IPlayer
+import dev.arbjerg.lavalink.protocol.v4.StreamMetadata
 import io.netty.buffer.ByteBuf
 import lavalink.server.config.ServerConfig
 import lavalink.server.io.SocketContext
@@ -97,6 +98,8 @@ class LavalinkPlayer(
 
     private var updateFuture: ScheduledFuture<*>? = null
     private var keepAliveFuture: ScheduledFuture<*>? = null
+    @Volatile
+    private var streamMetadata: StreamMetadata? = null
 
     override val isPlaying: Boolean
         get() = audioPlayer.playingTrack != null && !audioPlayer.isPaused
@@ -117,10 +120,22 @@ class LavalinkPlayer(
         return dynamicEncoder?.snapshot()
     }
 
+    fun streamMetadataSnapshot(): StreamMetadata? {
+        return streamMetadata
+    }
+
+    private fun handleStreamMetadata(metadata: StreamMetadata) {
+        if (metadata != streamMetadata) {
+            streamMetadata = metadata
+            sendPlayerUpdate(socketContext, this)
+        }
+    }
+
     fun destroy() {
         keepAliveFuture?.cancel(false)
         updateFuture?.cancel(false)
         activeProvider = null
+        streamMetadata = null
         audioPlayer.destroy()
         dynamicEncoder?.close()
     }
@@ -138,6 +153,10 @@ class LavalinkPlayer(
 
 
     override fun play(track: AudioTrack) {
+        streamMetadata = null
+        if (track is IcyHttpAudioTrack) {
+            track.setMetadataListener { meta -> handleStreamMetadata(meta) }
+        }
         audioPlayer.playTrack(track)
         sendPlayerUpdate(socketContext, this)
     }
@@ -164,6 +183,9 @@ class LavalinkPlayer(
         // updateFuture has not be initialised yet somehow.
         updateFuture?.cancel(false)
         keepAliveFuture?.cancel(false)
+        if (endReason != AudioTrackEndReason.REPLACED) {
+            streamMetadata = null
+        }
         synchronized(pollLock) {
             draining = false
             nextDrainNanos = 0L
